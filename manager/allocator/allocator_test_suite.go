@@ -1545,6 +1545,138 @@ func (suite *testSuite) TestNodeAttachmentOnLeadershipChange() {
 	watchNode(suite.T(), nodeWatch, false, isValidNode, node1, []string{"ingress", "net2"})
 }
 
+// TestNodeAttachmentKeptForUnallocatedTask is a regression test for
+// https://github.com/moby/moby/issues/54343.
+//
+// When a task is replaced on the same node (for example during a rolling
+// update of a global service), the old task goes to a terminal state while
+// the new task is already bound to the node but not yet allocated, and so has
+// no network attachments. The node must keep its load balancer attachment
+// for the network the new task is going to use. If the allocator drops the
+// attachment and frees its IP, the node may still hold the IP (the network
+// cannot be removed on the node while a container is attached to it), and
+// the IP may be handed to another task, which results in duplicate IPs.
+func (suite *testSuite) TestNodeAttachmentKeptForUnallocatedTask() {
+	s := store.NewMemoryStore(nil)
+	suite.NotNil(s)
+	defer s.Close()
+
+	a := suite.newAllocator(s)
+
+	net1 := &api.Network{
+		ID: "net1",
+		Spec: api.NetworkSpec{
+			Annotations: api.Annotations{
+				Name: "net1",
+			},
+		},
+	}
+
+	node1 := &api.Node{
+		ID: "node1",
+	}
+
+	svc1 := &api.Service{
+		ID: "svc1",
+		Spec: api.ServiceSpec{
+			Annotations: api.Annotations{
+				Name: "svc1",
+			},
+			Task: api.TaskSpec{
+				Networks: []*api.NetworkAttachmentConfig{
+					{
+						Target: "net1",
+					},
+				},
+			},
+			Mode: &api.ServiceSpec_Global{
+				Global: &api.GlobalService{},
+			},
+		},
+	}
+
+	task1 := &api.Task{
+		ID:           "task1",
+		ServiceID:    svc1.ID,
+		NodeID:       node1.ID,
+		DesiredState: api.TaskStateRunning,
+		Spec:         svc1.Spec.Task,
+	}
+
+	suite.NoError(s.Update(func(tx store.Tx) error {
+		suite.NoError(store.CreateNetwork(tx, net1))
+		suite.NoError(store.CreateNode(tx, node1))
+		suite.NoError(store.CreateService(tx, svc1))
+		suite.NoError(store.CreateTask(tx, task1))
+		return nil
+	}))
+
+	nodeWatch, cancel := state.Watch(s.WatchQueue(), api.EventUpdateNode{})
+	defer cancel()
+	taskWatch, cancel := state.Watch(s.WatchQueue(), api.EventUpdateTask{})
+	defer cancel()
+
+	defer suite.startAllocator(a)()
+
+	watchTask(suite.T(), s, taskWatch, false, isValidTask) // task1
+	watchNode(suite.T(), nodeWatch, false, isValidNode, node1, []string{"net1"})
+
+	lbAddress := func(n *api.Node) string {
+		for _, na := range n.Attachments {
+			if na.Network != nil && na.Network.ID == net1.ID && len(na.Addresses) > 0 {
+				return na.Addresses[0]
+			}
+		}
+		return ""
+	}
+
+	var origAddr string
+	s.View(func(tx store.ReadTx) {
+		origAddr = lbAddress(store.GetNode(tx, node1.ID))
+	})
+	suite.Require().NotEmpty(origAddr)
+
+	// Replace task1 by task2 on node1: task1 reaches a terminal state, and
+	// task2 is bound to node1, but not allocated yet.
+	suite.NoError(s.Update(func(tx store.Tx) error {
+		t1 := store.GetTask(tx, task1.ID)
+		t1.DesiredState = api.TaskStateShutdown
+		t1.Status.State = api.TaskStateShutdown
+		suite.NoError(store.UpdateTask(tx, t1))
+
+		suite.NoError(store.CreateTask(tx, &api.Task{
+			ID:           "task2",
+			ServiceID:    svc1.ID,
+			NodeID:       node1.ID,
+			DesiredState: api.TaskStateRunning,
+			Spec:         svc1.Spec.Task,
+		}))
+		return nil
+	}))
+
+	// Wait until task2 is allocated.
+	watchTask(suite.T(), s, taskWatch, false, func(t assert.TestingT, s *store.MemoryStore, task *api.Task) bool {
+		return assert.Equal(t, "task2", task.ID) && isValidTask(t, s, task)
+	})
+
+	// The node must never lose (or change) its load balancer IP on net1 while
+	// task1 is replaced by task2.
+	for {
+		select {
+		case ev := <-nodeWatch:
+			n := ev.(api.EventUpdateNode).Node
+			suite.Equal(origAddr, lbAddress(n), "node LB attachment on net1 was released or changed")
+			continue
+		case <-time.After(getWatchTimeout(true)):
+		}
+		break
+	}
+
+	s.View(func(tx store.ReadTx) {
+		suite.Equal(origAddr, lbAddress(store.GetNode(tx, node1.ID)))
+	})
+}
+
 func (suite *testSuite) TestAllocateServiceConflictingUserDefinedPorts() {
 	s := store.NewMemoryStore(nil)
 	suite.NotNil(s)
