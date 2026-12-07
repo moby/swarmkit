@@ -405,34 +405,57 @@ func (a *Allocator) getNodeNetworks(nodeID string) ([]*api.Network, error) {
 		// map[string]*api.Network and then convert to []*api.Network and
 		// return that, but it seems cleaner to have a separate set and list.
 		networkIDs := map[string]struct{}{}
+		addNetwork := func(n *api.Network) {
+			// if the network is an overlay network, and the network ID is
+			// not yet in the set of network IDs, then add it to the set and
+			// add the network to the list of networks we'll be returning
+			if _, ok := networkIDs[n.ID]; isOverlayNetwork(n) && !ok {
+				networkIDs[n.ID] = struct{}{}
+				networks = append(networks, n)
+			}
+		}
 		for _, task := range tasks {
-			// we don't need to check if a task is before the Assigned state.
-			// the only way we have a task with a NodeID that isn't yet in
-			// Assigned is if it's a global service task. this check is not
-			// necessary:
-			// if task.Status.State < api.TaskStateAssigned {
-			//     continue
-			// }
+			// we don't skip tasks that are before the Assigned state. the
+			// only way we have a task with a NodeID that isn't yet in
+			// Assigned is if it's a global service task, and the node is
+			// going to need its networks as well.
 			if task.Status.State > api.TaskStateRunning {
 				// we don't need to have network attachments for a task that's
 				// already in a terminal state
 				continue
 			}
 
-			// now go through the task's network attachments and find all of
-			// the networks
-			for _, attachment := range task.Networks {
-				// if the network is an overlay network, and the network ID is
-				// not yet in the set of network IDs, then add it to the set
-				// and add the network to the list of networks we'll be
-				// returning
-				if _, ok := networkIDs[attachment.Network.ID]; isOverlayNetwork(attachment.Network) && !ok {
-					networkIDs[attachment.Network.ID] = struct{}{}
-					// we don't need to worry about retrieving the network from
-					// the store, because the network in the attachment is an
-					// identical copy of the network in the store.
-					networks = append(networks, attachment.Network)
+			if task.Status.State < api.TaskStatePending && len(task.Networks) == 0 {
+				// the task is bound to this node, but its network
+				// attachments are not allocated yet. this happens for
+				// global service tasks, which get their NodeID when they
+				// are created, for example when a task is replaced during
+				// a rolling update. the node is going to need the networks
+				// in the task's spec, so take them from there. otherwise,
+				// the node's attachments could be removed (and their IPs
+				// freed) when the old task shuts down, only to be
+				// allocated again, with different IPs, once the new task
+				// is allocated. the node may still be using the old IP
+				// when that happens.
+				if task.DesiredState > api.TaskStateRunning {
+					// the task will never run.
+					continue
 				}
+				for _, n := range taskSpecNetworks(tx, task) {
+					if a.netCtx != nil && !a.netCtx.nwkAllocator.IsAllocated(n) {
+						continue
+					}
+					addNetwork(n)
+				}
+				continue
+			}
+
+			// now go through the task's network attachments and find all of
+			// the networks. we don't need to worry about retrieving the
+			// network from the store, because the network in the attachment
+			// is an identical copy of the network in the store.
+			for _, attachment := range task.Networks {
+				addNetwork(attachment.Network)
 			}
 		}
 	})
@@ -443,6 +466,27 @@ func (a *Allocator) getNodeNetworks(nodeID string) ([]*api.Network, error) {
 	}
 
 	return networks, err
+}
+
+// taskSpecNetworks returns the networks in the spec of a task that has not
+// been allocated yet. It uses the same networks as taskCreateNetworkAttachments,
+// except for the ingress network, which nodes always get an attachment for.
+func taskSpecNetworks(tx store.ReadTx, t *api.Task) []*api.Network {
+	// Always prefer NetworkAttachmentConfig in the TaskSpec
+	specNetworks := t.Spec.Networks
+	if len(specNetworks) == 0 && t.ServiceID != "" {
+		if s := store.GetService(tx, t.ServiceID); s != nil {
+			specNetworks = s.Spec.Networks
+		}
+	}
+
+	var networks []*api.Network
+	for _, na := range specNetworks {
+		if n := store.GetNetwork(tx, na.Target); n != nil {
+			networks = append(networks, n)
+		}
+	}
+	return networks
 }
 
 func (a *Allocator) allocateNodes(ctx context.Context, existingAddressesOnly bool) error {
