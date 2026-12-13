@@ -595,33 +595,34 @@ func (a *Agent) Publisher(ctx context.Context, subscriptionID string) (exec.LogP
 		return nil, nil, err
 	}
 
-	// make little closure for ending the log stream
-	sendCloseMsg := func() {
-		// send a close message, to tell the manager our logs are done
+	// All tasks in a subscription share one gRPC stream. Send must not
+	// overlap another Send or CloseSend on that stream.
+	var mu sync.Mutex
+	publish := exec.LogPublisherFunc(func(ctx context.Context, message api.LogMessage) error {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return publisher.Send(&api.PublishLogsMessage{
+			SubscriptionID: subscriptionID,
+			Messages:       []api.LogMessage{message},
+		})
+	})
+
+	// The worker closes the subscription once, including on cancellation.
+	closeStream := func() {
+		mu.Lock()
+		defer mu.Unlock()
+
 		publisher.Send(&api.PublishLogsMessage{
 			SubscriptionID: subscriptionID,
 			Close:          true,
 		})
-		// close the stream forreal. ignore the return value and the error,
-		// because we don't care.
 		publisher.CloseAndRecv()
 	}
-
-	return exec.LogPublisherFunc(func(ctx context.Context, message api.LogMessage) error {
-			select {
-			case <-ctx.Done():
-				sendCloseMsg()
-				return ctx.Err()
-			default:
-			}
-
-			return publisher.Send(&api.PublishLogsMessage{
-				SubscriptionID: subscriptionID,
-				Messages:       []api.LogMessage{message},
-			})
-		}), func() {
-			sendCloseMsg()
-		}, nil
+	return publish, closeStream, nil
 }
 
 // nodeDescriptionWithHostname retrieves node description, and overrides hostname if available
