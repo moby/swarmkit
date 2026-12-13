@@ -37,24 +37,30 @@ func (b *countingLogBroker) PublishLogs(stream api.LogBroker_PublishLogsServer) 
 	}
 }
 
-func TestConcurrentLogPublishing(t *testing.T) {
+func newLogTestAgent(t *testing.T) (*Agent, <-chan map[string]int) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := grpc.NewServer()
-	defer server.Stop()
+	t.Cleanup(server.Stop)
 	broker := &countingLogBroker{counts: make(chan map[string]int, 1)}
 	api.RegisterLogBrokerServer(server, broker)
 	go server.Serve(listener)
 
 	cc, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
-	defer cc.Close()
+	t.Cleanup(func() { cc.Close() })
 	a := &Agent{sessionq: make(chan sessionOperation)}
 	go func() {
 		op := <-a.sessionq
 		op.response <- op.fn(&session{conn: &connectionbroker.Conn{ClientConn: cc}})
 	}()
 
+	return a, broker.counts
+}
+
+func TestConcurrentLogPublishing(t *testing.T) {
+	a, counts := newLogTestAgent(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	publisher, closeStream, err := a.Publisher(ctx, "subscription")
@@ -76,8 +82,8 @@ func TestConcurrentLogPublishing(t *testing.T) {
 	wg.Wait()
 	closeStream()
 	select {
-	case counts := <-broker.counts:
-		require.Equal(t, map[string]int{"one": lines, "two": lines}, counts)
+	case got := <-counts:
+		require.Equal(t, map[string]int{"one": lines, "two": lines}, got)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}

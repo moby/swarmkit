@@ -583,12 +583,12 @@ func (a *Agent) Publisher(ctx context.Context, subscriptionID string) (exec.LogP
 	// ready. Ideally, they would use a separate connection completely.
 
 	var (
-		err       error
-		publisher api.LogBroker_PublishLogsClient
+		err    error
+		stream api.LogBroker_PublishLogsClient
 	)
 
 	err = a.withSession(ctx, func(session *session) error {
-		publisher, err = api.NewLogBrokerClient(session.conn.ClientConn).PublishLogs(ctx)
+		stream, err = api.NewLogBrokerClient(session.conn.ClientConn).PublishLogs(ctx)
 		return err
 	})
 	if err != nil {
@@ -598,31 +598,31 @@ func (a *Agent) Publisher(ctx context.Context, subscriptionID string) (exec.LogP
 	// All tasks in a subscription share one gRPC stream. Send must not
 	// overlap another Send or CloseSend on that stream.
 	var mu sync.Mutex
-	publish := exec.LogPublisherFunc(func(ctx context.Context, message api.LogMessage) error {
+	publish := func(ctx context.Context, message api.LogMessage) error {
 		mu.Lock()
 		defer mu.Unlock()
 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return publisher.Send(&api.PublishLogsMessage{
+		return stream.Send(&api.PublishLogsMessage{
 			SubscriptionID: subscriptionID,
 			Messages:       []api.LogMessage{message},
 		})
-	})
+	}
 
 	// The worker closes the subscription once, including on cancellation.
 	closeStream := func() {
 		mu.Lock()
 		defer mu.Unlock()
 
-		publisher.Send(&api.PublishLogsMessage{
+		stream.Send(&api.PublishLogsMessage{
 			SubscriptionID: subscriptionID,
 			Close:          true,
 		})
-		publisher.CloseAndRecv()
+		stream.CloseAndRecv()
 	}
-	return publish, closeStream, nil
+	return exec.LogPublisherFunc(publish), closeStream, nil
 }
 
 // nodeDescriptionWithHostname retrieves node description, and overrides hostname if available
