@@ -583,45 +583,46 @@ func (a *Agent) Publisher(ctx context.Context, subscriptionID string) (exec.LogP
 	// ready. Ideally, they would use a separate connection completely.
 
 	var (
-		err       error
-		publisher api.LogBroker_PublishLogsClient
+		err    error
+		stream api.LogBroker_PublishLogsClient
 	)
 
 	err = a.withSession(ctx, func(session *session) error {
-		publisher, err = api.NewLogBrokerClient(session.conn.ClientConn).PublishLogs(ctx)
+		stream, err = api.NewLogBrokerClient(session.conn.ClientConn).PublishLogs(ctx)
 		return err
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// make little closure for ending the log stream
-	sendCloseMsg := func() {
-		// send a close message, to tell the manager our logs are done
-		publisher.Send(&api.PublishLogsMessage{
+	// All tasks in a subscription share one gRPC stream. Send must not
+	// overlap another Send or CloseSend on that stream.
+	var mu sync.Mutex
+	publish := func(ctx context.Context, message api.LogMessage) error {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return stream.Send(&api.PublishLogsMessage{
+			SubscriptionID: subscriptionID,
+			Messages:       []api.LogMessage{message},
+		})
+	}
+
+	// The worker closes the subscription once, including on cancellation.
+	closeStream := func() {
+		mu.Lock()
+		defer mu.Unlock()
+
+		stream.Send(&api.PublishLogsMessage{
 			SubscriptionID: subscriptionID,
 			Close:          true,
 		})
-		// close the stream forreal. ignore the return value and the error,
-		// because we don't care.
-		publisher.CloseAndRecv()
+		stream.CloseAndRecv()
 	}
-
-	return exec.LogPublisherFunc(func(ctx context.Context, message api.LogMessage) error {
-			select {
-			case <-ctx.Done():
-				sendCloseMsg()
-				return ctx.Err()
-			default:
-			}
-
-			return publisher.Send(&api.PublishLogsMessage{
-				SubscriptionID: subscriptionID,
-				Messages:       []api.LogMessage{message},
-			})
-		}), func() {
-			sendCloseMsg()
-		}, nil
+	return exec.LogPublisherFunc(publish), closeStream, nil
 }
 
 // nodeDescriptionWithHostname retrieves node description, and overrides hostname if available
