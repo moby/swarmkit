@@ -194,6 +194,7 @@ func (o *Orchestrator) handleEvent(ctx context.Context, event events.Event) {
 	var (
 		service *api.Service
 		task    *api.Task
+		node    *api.Node
 	)
 
 	switch ev := event.(type) {
@@ -208,6 +209,10 @@ func (o *Orchestrator) handleEvent(ctx context.Context, event events.Event) {
 		}
 	case api.EventUpdateTask:
 		task = ev.Task
+	case api.EventCreateNode:
+		node = ev.Node
+	case api.EventUpdateNode:
+		node = ev.Node
 	}
 
 	// if this is a task event, we should check if it means the service
@@ -234,6 +239,35 @@ func (o *Orchestrator) handleEvent(ctx context.Context, event events.Event) {
 	}
 
 	if orchestrator.IsGlobalJob(service) {
+		if err := o.globalReconciler.ReconcileService(service.ID); err != nil {
+			log.G(ctx).WithField(
+				"service.id", service.ID,
+			).WithError(err).Error("error reconciling global job")
+		}
+	}
+
+	// global jobs run one task on every node that is ready and active. a node
+	// that has just become eligible, such as one that joined the cluster
+	// after the job's other tasks had already completed, still needs its own
+	// task, so reconcile all global jobs. nodes that are not ready and
+	// active cannot take new tasks, and replicated jobs are not tied to
+	// nodes, so there is nothing to do for them.
+	if node != nil && node.Status.State == api.NodeStatus_READY && node.Spec.Availability == api.NodeAvailabilityActive {
+		o.reconcileGlobalJobs(ctx)
+	}
+}
+
+// reconcileGlobalJobs reconciles every global job service in the store.
+func (o *Orchestrator) reconcileGlobalJobs(ctx context.Context) {
+	var services []*api.Service
+	o.store.View(func(tx store.ReadTx) {
+		services, _ = store.FindServices(tx, store.All)
+	})
+
+	for _, service := range services {
+		if !orchestrator.IsGlobalJob(service) {
+			continue
+		}
 		if err := o.globalReconciler.ReconcileService(service.ID); err != nil {
 			log.G(ctx).WithField(
 				"service.id", service.ID,
