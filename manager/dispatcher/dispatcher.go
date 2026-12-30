@@ -793,9 +793,26 @@ func (d *Dispatcher) processUpdates(ctx context.Context) {
 					schedulingDelayTimer.UpdateSince(start)
 				}
 
+				// Agents re-report the status of every task, including
+				// finished ones, when they register a new session after a
+				// daemon restart. If the state has not changed, keep the
+				// original AppliedAt/AppliedBy: refreshing AppliedAt for
+				// the whole task history in random map order makes an
+				// older failed task in a slot look more recent than the
+				// completed task that replaced it, so the restart
+				// orchestrator starts a finished on-failure service
+				// again after the next restart.
+				// See https://github.com/moby/moby/issues/54542
+				stateChanged := task.Status.State != taskStatus.State
+				appliedAt, appliedBy := task.Status.AppliedAt, task.Status.AppliedBy
 				task.Status = *taskStatus
-				task.Status.AppliedBy = d.securityConfig.ClientTLSCreds.NodeID()
-				task.Status.AppliedAt = ptypes.MustTimestampProto(time.Now())
+				if stateChanged {
+					task.Status.AppliedBy = d.securityConfig.ClientTLSCreds.NodeID()
+					task.Status.AppliedAt = ptypes.MustTimestampProto(time.Now())
+				} else {
+					task.Status.AppliedBy = appliedBy
+					task.Status.AppliedAt = appliedAt
+				}
 				logger.Debugf("state for task %v updated to %v", task.GetID(), task.Status.State)
 				if err := store.UpdateTask(tx, task); err != nil {
 					logger.WithError(err).Error("failed to update task status")
