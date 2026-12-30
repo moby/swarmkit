@@ -23,6 +23,7 @@ import (
 	"github.com/moby/swarmkit/v2/manager/drivers"
 	"github.com/moby/swarmkit/v2/manager/state/store"
 	"github.com/moby/swarmkit/v2/node/plugin"
+	"github.com/moby/swarmkit/v2/protobuf/ptypes"
 	"github.com/moby/swarmkit/v2/testutils"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
@@ -1552,6 +1553,85 @@ func TestTaskUpdate(t *testing.T) {
 		assert.Equal(t, storeTask4.Status.State, api.TaskStateShutdown)
 	})
 
+}
+
+// TestTaskUpdateSameStatePreservesAppliedAt verifies that re-reporting a
+// task status whose state has not changed (as agents do for every task when
+// they register a new session after a daemon restart) does not refresh
+// Status.AppliedAt. Refreshing it in random map order makes an older failed
+// task in a slot look newer than the completed task that replaced it, so a
+// finished on-failure service is restarted after the next daemon restart.
+// See https://github.com/moby/moby/issues/54542
+func TestTaskUpdateSameStatePreservesAppliedAt(t *testing.T) {
+	gd := startDispatcher(t, DefaultConfig())
+	defer gd.Close()
+
+	stream, err := gd.Clients[0].Session(context.Background(), &api.SessionRequest{})
+	require.NoError(t, err)
+	defer stream.CloseSend()
+	resp, err := stream.Recv()
+	require.NoError(t, err)
+	sessionID := resp.SessionID
+	nodeID := resp.Node.ID
+
+	appliedAt := ptypes.MustTimestampProto(time.Now().Add(-time.Hour))
+	// completedTask already finished; its status is re-reported unchanged.
+	completedTask := &api.Task{
+		ID:     "completedTask",
+		NodeID: nodeID,
+		Status: api.TaskStatus{
+			State:     api.TaskStateCompleted,
+			AppliedAt: appliedAt,
+		},
+	}
+	// transitioningTask moves to a new state, so AppliedAt must be refreshed.
+	transitioningTask := &api.Task{
+		ID:     "transitioningTask",
+		NodeID: nodeID,
+		Status: api.TaskStatus{
+			State:     api.TaskStateRunning,
+			AppliedAt: appliedAt,
+		},
+	}
+	err = gd.Store.Update(func(tx store.Tx) error {
+		require.NoError(t, store.CreateTask(tx, completedTask))
+		require.NoError(t, store.CreateTask(tx, transitioningTask))
+		return nil
+	})
+	require.NoError(t, err)
+
+	updReq := &api.UpdateTaskStatusRequest{
+		SessionID: sessionID,
+		Updates: []*api.UpdateTaskStatusRequest_TaskStatusUpdate{
+			{
+				TaskID: completedTask.ID,
+				Status: &api.TaskStatus{State: api.TaskStateCompleted},
+			},
+			{
+				TaskID: transitioningTask.ID,
+				Status: &api.TaskStatus{State: api.TaskStateCompleted},
+			},
+		},
+	}
+	_, err = gd.Clients[0].UpdateTaskStatus(context.Background(), updReq)
+	require.NoError(t, err)
+
+	gd.dispatcherServer.processUpdates(context.Background())
+
+	gd.Store.View(func(readTx store.ReadTx) {
+		storedCompleted := store.GetTask(readTx, completedTask.ID)
+		require.NotNil(t, storedCompleted)
+		assert.Equal(t, api.TaskStateCompleted, storedCompleted.Status.State)
+		assert.Equal(t, appliedAt, storedCompleted.Status.AppliedAt,
+			"re-reporting an unchanged state must not refresh AppliedAt")
+
+		storedTransitioning := store.GetTask(readTx, transitioningTask.ID)
+		require.NotNil(t, storedTransitioning)
+		assert.Equal(t, api.TaskStateCompleted, storedTransitioning.Status.State)
+		require.NotNil(t, storedTransitioning.Status.AppliedAt)
+		assert.Greater(t, storedTransitioning.Status.AppliedAt.Seconds, appliedAt.Seconds,
+			"a state change must refresh AppliedAt")
+	})
 }
 
 func TestTaskUpdateNoCert(t *testing.T) {
